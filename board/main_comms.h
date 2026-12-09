@@ -90,6 +90,26 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
       resp[3] = ((time & 0xFF000000U) >> 24U);
       resp_len = 4U;
       break;
+    // **** 0xa9: race telemetry (race.h), from byte param1
+    case 0xa9:
+      if (req->param1 < sizeof(race_telemetry)) {
+        resp_len = MIN(sizeof(race_telemetry) - req->param1, USBPACKET_MAX_SIZE);
+        (void)memcpy(resp, &((uint8_t *)&race_telemetry)[req->param1], resp_len);
+      }
+      break;
+    // **** 0xaa: race probe: fire param1 us after the stock frame. Only while the safety mode's slot
+    //            allows probing.
+    case 0xaa:
+      race_probe_set(req->param1, race_probe.hold_mode);
+      break;
+    // **** 0xab: race probe: hold as the slot says (0) or never (1)
+    case 0xab:
+      race_probe_set(race_probe.delay_us, (uint8_t)MIN(req->param1, 1U));
+      break;
+    // **** 0xac: race probe: build nothing for the next param1 stock frames (a missed race frame)
+    case 0xac:
+      race_probe_skip(req->param1);
+      break;
     // **** 0xb0: set IR power
     case 0xb0:
       current_board->set_ir_power(req->param1);

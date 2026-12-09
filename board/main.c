@@ -32,6 +32,7 @@ void set_safety_mode(uint16_t mode, uint16_t param) {
   if ((faults & PERMANENT_FAULTS) != 0U) {
     mode_copy = SAFETY_SILENT;
   }
+  race_reset();
   mpu_safety_open();
   int err = set_safety_hooks(mode_copy, param);
   if (err == -1) {

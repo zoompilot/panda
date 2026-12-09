@@ -32,7 +32,8 @@ static bool fdcan_request_init(FDCAN_GlobalTypeDef *FDCANx) {
 // CAN_SM_0
 static void fdcan_track_config(FDCAN_GlobalTypeDef *FDCANx) {
   volatile uint32_t *regs[] = {&(FDCANx->NBTP), &(FDCANx->DBTP), &(FDCANx->IE), &(FDCANx->ILS), &(FDCANx->ILE), &(FDCANx->GFC),
-                               &(FDCANx->SIDFC), &(FDCANx->XIDFC), &(FDCANx->RXF0C), &(FDCANx->RXESC), &(FDCANx->TXBC), &(FDCANx->TXESC)};
+                               &(FDCANx->SIDFC), &(FDCANx->XIDFC), &(FDCANx->RXF0C), &(FDCANx->RXESC), &(FDCANx->TXBC), &(FDCANx->TXESC),
+                               &(FDCANx->TXBTIE)};
   for (uint8_t i = 0U; i < (sizeof(regs) / sizeof(regs[0])); i++) {
     register_set(regs[i], *regs[i], 0xFFFFFFFFU);
   }
@@ -160,6 +161,9 @@ void llcan_irq_enable(const FDCAN_GlobalTypeDef *FDCANx) {
   }
 }
 
+// set by can_init before each llcan_init
+static bool llcan_no_tx_pause[3] = {false, false, false};
+
 bool llcan_init(FDCAN_GlobalTypeDef *FDCANx) {
   uint32_t can_number = CAN_NUM_FROM_CANIF(FDCANx);
   bool ret = fdcan_request_init(FDCANx);
@@ -169,8 +173,14 @@ bool llcan_init(FDCAN_GlobalTypeDef *FDCANx) {
     FDCANx->CCCR |= FDCAN_CCCR_CCE;
     // Enable automatic retransmission
     FDCANx->CCCR &= ~(FDCAN_CCCR_DAR);
-    // Enable transmission pause feature
-    FDCANx->CCCR |= FDCAN_CCCR_TXP;
+    // Transmission pause: the core waits two bit times after each frame it sends, so a frame
+    // another node has pending goes next. Off only on a bus the race holds (race.h): its hold
+    // frames have to keep the bus between them.
+    if (llcan_no_tx_pause[can_number]) {
+      FDCANx->CCCR &= ~(FDCAN_CCCR_TXP);
+    } else {
+      FDCANx->CCCR |= FDCAN_CCCR_TXP;
+    }
     // Disable protocol exception handling
     FDCANx->CCCR |= FDCAN_CCCR_PXHD;
     // FD with BRS
@@ -199,12 +209,13 @@ bool llcan_init(FDCAN_GlobalTypeDef *FDCANx) {
     // RX FIFO 0 switch to non-blocking (overwrite) mode
     FDCANx->RXF0C |= FDCAN_RXF0C_F0OM;
 
-    // TX FIFO (mode set earlier)
+    // TX buffers: dedicated ones first, then the TX FIFO (mode set earlier)
     FDCANx->TXBC |= (FDCAN_TX_FIFO_OFFSET + (can_number * FDCAN_OFFSET_W)) << FDCAN_TXBC_TBSA_Pos;
+    FDCANx->TXBC |= FDCAN_TX_BUF_EL_CNT << FDCAN_TXBC_NDTB_Pos;
     FDCANx->TXBC |= FDCAN_TX_FIFO_EL_CNT << FDCAN_TXBC_TFQS_Pos;
 
     // Flush allocated RAM
-    uint32_t EndAddress = TxFIFOSA + (FDCAN_TX_FIFO_EL_CNT * FDCAN_TX_FIFO_EL_SIZE);
+    uint32_t EndAddress = TxFIFOSA + (FDCAN_TX_EL_CNT * FDCAN_TX_FIFO_EL_SIZE);
     for (uint32_t RAMcounter = RxFIFO0SA; RAMcounter < EndAddress; RAMcounter += 4U) {
         *(uint32_t *)(RAMcounter) = 0x00000000;
     }
@@ -220,6 +231,10 @@ bool llcan_init(FDCAN_GlobalTypeDef *FDCANx) {
     // Messages for INT1 (Only TFE works?)
     FDCANx->ILS |= FDCAN_ILS_TFEL;
     FDCANx->IE |= FDCAN_IE_TFEE; // Tx FIFO empty
+    // and transmission complete on the dedicated buffers (race.h times its frames by it)
+    FDCANx->ILS |= FDCAN_ILS_TCL;
+    FDCANx->TXBTIE = (1UL << FDCAN_TX_BUF_EL_CNT) - 1UL;
+    FDCANx->IE |= FDCAN_IE_TCE;
 
     fdcan_track_config(FDCANx);
     ret = fdcan_exit_init(FDCANx);
