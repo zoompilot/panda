@@ -3,6 +3,7 @@
 
 #include "board/drivers/drivers.h"
 #include "opendbc/safety/ignition.h"
+#include "board/drivers/race.h"
 
 uint32_t safety_tx_blocked = 0;
 uint32_t safety_rx_invalid = 0;
@@ -161,13 +162,16 @@ bool can_check_checksum(CANPacket_t *packet) {
 
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
   bool tx_allowed = skip_tx_hook;
+  const RaceSlot *race_slot = NULL;  // forwarded frames are never held
   if (!tx_allowed) {
     mpu_safety_open();
     tx_allowed = safety_tx_hook(to_push) != 0;
+    race_slot = safety_race_slot();
     mpu_safety_close();
   }
   if (tx_allowed) {
-    if (bus_number < PANDA_CAN_CNT) {
+    // a frame for the race slot goes out later, built into the stock sender's next one (race.h)
+    if (!race_hold(race_slot, to_push, bus_number) && (bus_number < PANDA_CAN_CNT)) {
       // add CAN packet to send queue
       tx_buffer_overflow += can_push(can_queues[bus_number], to_push) ? 0U : 1U;
       process_can(CAN_NUM_FROM_BUS_NUM(bus_number));

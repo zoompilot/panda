@@ -200,7 +200,9 @@ static void can_rx(uint8_t can_number) {
     mpu_safety_open();
     int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
     safety_rx_invalid += safety_rx_hook(&to_push) ? 0U : 1U;
+    const RaceSlot *race_slot = safety_race_slot();
     mpu_safety_close();
+    race_rx(race_slot, &to_push, bus_number);
     if (bus_fwd_num >= 0) {
       CANPacket_t to_send;
 
