@@ -2,6 +2,7 @@
 #define BOARD_DRIVERS_FDCAN_H
 
 #include "board/drivers/drivers.h"
+#include "board/drivers/race_hw.h"
 
 FDCAN_GlobalTypeDef *cans[PANDA_CAN_CNT] = {FDCAN1, FDCAN2, FDCAN3};
 
@@ -85,21 +86,6 @@ void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg) {
 }
 
 // ***************************** CAN *****************************
-// One TX element: dedicated buffers first, then the TX FIFO's (tx_index counts across both).
-static void fdcan_write_tx_element(uint8_t can_number, uint32_t tx_index, const CANPacket_t *to_send, bool fd) {
-  uint32_t TxSA = FDCAN_START_ADDRESS + (can_number * FDCAN_OFFSET) + (FDCAN_RX_FIFO_0_EL_CNT * FDCAN_RX_FIFO_0_EL_SIZE);
-  canfd_fifo *el = (canfd_fifo *)(TxSA + (tx_index * FDCAN_TX_FIFO_EL_SIZE));
-  el->header[0] = (to_send->extended << 30) | ((to_send->extended != 0U) ? (to_send->addr) : (to_send->addr << 18));
-  uint32_t canfd_enabled_header = fd ? (1UL << 21) : 0UL;
-  uint32_t brs_enabled_header = bus_config[can_number].brs_enabled ? (1UL << 20) : 0UL;
-  el->header[1] = (to_send->data_len_code << 16) | canfd_enabled_header | brs_enabled_header;
-  uint8_t data_len_w = (dlc_to_len[to_send->data_len_code] / 4U);
-  data_len_w += ((dlc_to_len[to_send->data_len_code] % 4U) > 0U) ? 1U : 0U;
-  for (unsigned int i = 0; i < data_len_w; i++) {
-    BYTE_ARRAY_TO_WORD(el->data_word[i], &to_send->data[i*4U]);
-  }
-}
-
 // FDFDCANx_IT1 IRQ Handler (TX)
 void process_can(uint8_t can_number) {
   if (can_number != 0xffU) {
@@ -116,12 +102,27 @@ void process_can(uint8_t can_number) {
         if (can_check_checksum(&to_send)) {
           can_health[can_number].total_tx_cnt += 1U;
 
-          // get the index of the next TX FIFO element (after the dedicated buffers)
+          uint32_t TxFIFOSA = FDCAN_START_ADDRESS + (can_number * FDCAN_OFFSET) + (FDCAN_RX_FIFO_0_EL_CNT * FDCAN_RX_FIFO_0_EL_SIZE);
+          // get the index of the next TX FIFO element (0 to FDCAN_TX_FIFO_EL_CNT - 1)
           uint32_t tx_index = (FDCANx->TXFQS >> FDCAN_TXFQS_TFQPI_Pos) & 0x1FU;
+          // only send if we have received a packet
+          canfd_fifo *fifo;
+          fifo = (canfd_fifo *)(TxFIFOSA + (tx_index * FDCAN_TX_FIFO_EL_SIZE));
+
+          fifo->header[0] = (to_send.extended << 30) | ((to_send.extended != 0U) ? (to_send.addr) : (to_send.addr << 18));
 
           // If canfd_auto is set, outgoing packets will be automatically sent as CAN-FD if an incoming CAN-FD packet was seen
           bool fd = bus_config[can_number].canfd_auto ? bus_config[can_number].canfd_enabled : (bool)(to_send.fd > 0U);
-          fdcan_write_tx_element(can_number, tx_index, &to_send, fd);
+          uint32_t canfd_enabled_header = fd ? (1UL << 21) : 0UL;
+
+          uint32_t brs_enabled_header = bus_config[can_number].brs_enabled ? (1UL << 20) : 0UL;
+          fifo->header[1] = (to_send.data_len_code << 16) | canfd_enabled_header | brs_enabled_header;
+
+          uint8_t data_len_w = (dlc_to_len[to_send.data_len_code] / 4U);
+          data_len_w += ((dlc_to_len[to_send.data_len_code] % 4U) > 0U) ? 1U : 0U;
+          for (unsigned int i = 0; i < data_len_w; i++) {
+            BYTE_ARRAY_TO_WORD(fifo->data_word[i], &to_send.data[i*4U]);
+          }
 
           FDCANx->TXBAR = (1UL << tx_index);
 
@@ -148,142 +149,6 @@ void process_can(uint8_t can_number) {
     }
     EXIT_CRITICAL();
   }
-}
-
-// ***************************** race hardware (race.h) *****************************
-
-// Dedicated buffers whose completion race_tx_complete has passed on. TXBTO stays set until the
-// buffer is requested again, so each request clears its bit here.
-static uint32_t race_tx_reported[PANDA_CAN_CNT] = {0U, 0U, 0U};
-
-static uint8_t race_can_number(uint8_t bus) {
-  return (bus < PANDA_CAN_CNT) ? CAN_NUM_FROM_BUS_NUM(bus) : 0xFFU;
-}
-
-// A classic CAN frame into a free dedicated buffer; with echo it comes back to USB as its TX echo
-// (our frame does, the hold frames do not).
-bool race_hw_send(uint8_t bus, uint8_t buf, const CANPacket_t *pkt, bool echo) {
-  bool sent = false;
-  uint8_t can_number = race_can_number(bus);
-  if ((can_number < PANDA_CAN_CNT) && (buf < FDCAN_TX_BUF_EL_CNT)) {
-    ENTER_CRITICAL();
-    FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
-    if (((FDCANx->TXBRP & (1UL << buf)) == 0U) && ((FDCANx->PSR & FDCAN_PSR_BO) == 0U)) {
-      fdcan_write_tx_element(can_number, buf, pkt, false);
-      race_tx_reported[can_number] &= ~(1UL << buf);
-      FDCANx->TXBAR = (1UL << buf);
-      can_health[can_number].total_tx_cnt += 1U;
-      sent = true;
-      if (echo) {
-        CANPacket_t to_push = *pkt;
-        to_push.fd = 0U;
-        to_push.returned = 1U;
-        to_push.rejected = 0U;
-        to_push.bus = bus;
-        can_set_checksum(&to_push);
-        rx_buffer_overflow += can_push(&can_rx_q, &to_push) ? 0U : 1U;
-      }
-    }
-    EXIT_CRITICAL();
-  }
-  return sent;
-}
-
-// A dedicated buffer's frame again: the element stays in message RAM after it goes out.
-bool race_hw_resend(uint8_t bus, uint8_t buf) {
-  bool sent = false;
-  uint8_t can_number = race_can_number(bus);
-  if ((can_number < PANDA_CAN_CNT) && (buf < FDCAN_TX_BUF_EL_CNT)) {
-    ENTER_CRITICAL();
-    FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
-    if (((FDCANx->TXBRP & (1UL << buf)) == 0U) && ((FDCANx->PSR & FDCAN_PSR_BO) == 0U)) {
-      race_tx_reported[can_number] &= ~(1UL << buf);
-      FDCANx->TXBAR = (1UL << buf);
-      can_health[can_number].total_tx_cnt += 1U;
-      sent = true;
-    }
-    EXIT_CRITICAL();
-  }
-  return sent;
-}
-
-bool race_hw_pending(uint8_t bus, uint8_t buf) {
-  bool pending = false;
-  uint8_t can_number = race_can_number(bus);
-  if ((can_number < PANDA_CAN_CNT) && (buf < FDCAN_TX_BUF_EL_CNT)) {
-    pending = (CANIF_FROM_CAN_NUM(can_number)->TXBRP & (1UL << buf)) != 0U;
-  }
-  return pending;
-}
-
-void race_hw_cancel(uint8_t bus, uint8_t buf) {
-  uint8_t can_number = race_can_number(bus);
-  if ((can_number < PANDA_CAN_CNT) && (buf < FDCAN_TX_BUF_EL_CNT)) {
-    CANIF_FROM_CAN_NUM(can_number)->TXBCR = (1UL << buf);
-  }
-}
-
-uint32_t race_hw_errors(uint8_t bus) {
-  uint8_t can_number = race_can_number(bus);
-  return (can_number < PANDA_CAN_CNT) ? can_health[can_number].total_error_cnt : 0U;
-}
-
-// The microsecond timer's compare channels: CCR1 a delayed fire, CCR2 the start of a hold. Both
-// interrupts stay enabled; the handler acts only on an armed channel, so the compare match each
-// timer wrap (71 minutes) does nothing.
-static volatile bool race_timer_armed[2] = {false, false};
-
-void race_hw_timer_arm(uint8_t timer, uint32_t at_us) {
-  if (timer < 2U) {
-    ENTER_CRITICAL();
-    if (timer == RACE_TIMER_FIRE) {
-      MICROSECOND_TIMER->CCR1 = at_us;
-      MICROSECOND_TIMER->SR = ~TIM_SR_CC1IF;
-    } else {
-      MICROSECOND_TIMER->CCR2 = at_us;
-      MICROSECOND_TIMER->SR = ~TIM_SR_CC2IF;
-    }
-    race_timer_armed[timer] = true;
-    EXIT_CRITICAL();
-  }
-}
-
-static void race_timer_irq_handler(void) {
-  uint32_t sr = MICROSECOND_TIMER->SR;
-  MICROSECOND_TIMER->SR = ~(sr & (TIM_SR_CC1IF | TIM_SR_CC2IF));
-  if (((sr & TIM_SR_CC2IF) != 0U) && race_timer_armed[RACE_TIMER_HOLD]) {
-    race_timer_armed[RACE_TIMER_HOLD] = false;
-    race_timer_hold();
-  }
-  if (((sr & TIM_SR_CC1IF) != 0U) && race_timer_armed[RACE_TIMER_FIRE]) {
-    race_timer_armed[RACE_TIMER_FIRE] = false;
-    race_timer_fire();
-  }
-}
-
-// Transmission complete on the dedicated buffers: tell the race each one that left the bus.
-static void race_tx_complete(uint8_t can_number) {
-  FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
-  if ((FDCANx->IR & FDCAN_IR_TC) != 0U) {
-    uint32_t now = microsecond_timer_get();
-    FDCANx->IR = FDCAN_IR_TC;
-    uint32_t done = FDCANx->TXBTO & ((1UL << FDCAN_TX_BUF_EL_CNT) - 1UL);
-    for (uint8_t buf = 0U; buf < FDCAN_TX_BUF_EL_CNT; buf++) {
-      uint32_t bit = 1UL << buf;
-      if (((done & bit) != 0U) && ((race_tx_reported[can_number] & bit) == 0U)) {
-        race_tx_reported[can_number] |= bit;
-        race_tx_done(buf, now);
-      }
-    }
-  }
-}
-
-static void race_hw_init(void) {
-  REGISTER_INTERRUPT(TIM2_IRQn, race_timer_irq_handler, 2000U, FAULT_INTERRUPT_RATE_CAN_1)
-  register_set(&(MICROSECOND_TIMER->DIER), TIM_DIER_CC1IE | TIM_DIER_CC2IE, 0x5F5FU);
-  MICROSECOND_TIMER->SR = 0U;
-  NVIC_ClearPendingIRQ(TIM2_IRQn);
-  nvic_enable(TIM2_IRQn);
 }
 
 // FDFDCANx_IT0 IRQ Handler (RX and errors)
@@ -405,14 +270,8 @@ bool can_init(uint8_t can_number) {
   if (can_number != 0xffU) {
     FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
     ret &= can_set_speed(can_number);
-    // the bus a race slot holds sends its hold frames back to back
-    mpu_safety_open();
-    const RaceSlot *race_slot = safety_race_slot();
-    llcan_no_tx_pause[can_number] = (race_slot != NULL) && (race_slot->period_us != 0U) &&
-                                    (race_can_number(race_slot->bus) == can_number);
-    mpu_safety_close();
+    race_hw_init(can_number);
     ret &= llcan_init(FDCANx);
-    race_hw_init();
     // in case there are queued up messages
     process_can(can_number);
   }

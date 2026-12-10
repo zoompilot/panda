@@ -161,7 +161,7 @@ void llcan_irq_enable(const FDCAN_GlobalTypeDef *FDCANx) {
   }
 }
 
-// set by can_init before each llcan_init
+// set by can_init (race_hw_init) and kept across the core's resets
 static bool llcan_no_tx_pause[3] = {false, false, false};
 
 bool llcan_init(FDCAN_GlobalTypeDef *FDCANx) {

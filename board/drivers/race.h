@@ -25,7 +25,7 @@
 
 #include "board/drivers/drivers.h"
 
-// Hardware the race uses (fdcan.h on the panda, stubbed by the host tests): dedicated transmit
+// Hardware the race uses (race_hw.h on the panda, stubbed by the host tests): dedicated transmit
 // buffers that go out ahead of the transmit FIFO by priority, and microsecond timer compares.
 #define RACE_BUF_FRAME 0U   // our frame for the slot
 #define RACE_BUF_HOLD 1U    // first of RACE_HOLD_FRAMES hold frames
@@ -47,6 +47,7 @@ void race_tx_done(uint8_t buf, uint32_t now);
 void race_probe_set(uint32_t delay_us, uint8_t hold_mode);
 void race_probe_skip(uint32_t fires);
 void race_reset(void);
+uint32_t race_comms(uint8_t request, uint16_t param1, uint8_t *resp);
 
 // What the race is doing, for the race telemetry request (0xa9) and the calibration tool.
 typedef struct __attribute__((packed)) {
@@ -674,6 +675,30 @@ void race_probe_skip(uint32_t fires) {
   if (race_probe.active) {
     race_probe.skip = MIN(fires, 50U);
   }
+}
+
+// The race's USB control requests (main_comms.h); returns the response length.
+//   0xa9: telemetry, from byte param1
+//   0xaa: probe: fire param1 us after the stock frame. Only while the safety mode's slot allows probing.
+//   0xab: probe: hold as the slot says (0) or never (1)
+//   0xac: probe: build nothing for the next param1 stock frames (a missed race frame)
+uint32_t race_comms(uint8_t request, uint16_t param1, uint8_t *resp) {
+  uint32_t resp_len = 0U;
+  if (request == 0xa9U) {
+    if (param1 < sizeof(race_telemetry)) {
+      resp_len = MIN(sizeof(race_telemetry) - param1, USBPACKET_MAX_SIZE);
+      (void)memcpy(resp, &((uint8_t *)&race_telemetry)[param1], resp_len);
+    }
+  } else if (request == 0xaaU) {
+    race_probe_set(param1, race_probe.hold_mode);
+  } else if (request == 0xabU) {
+    race_probe_set(race_probe.delay_us, (uint8_t)MIN(param1, 1U));
+  } else if (request == 0xacU) {
+    race_probe_skip(param1);
+  } else {
+    // not the race's
+  }
+  return resp_len;
 }
 
 #endif  // BOARD_DRIVERS_RACE_H
