@@ -22,7 +22,7 @@ CANPacket = libpanda_py.CANPacket
 
 RADAR_RACE, PCM_HOLD, RACE_PROBE = (f.value for f in (MazdaSafetyFlags.RADAR_RACE, MazdaSafetyFlags.PCM_HOLD,
                                                      MazdaSafetyFlags.RACE_PROBE))
-CRZ_INFO, ENGINE = 0x21B, 0xFD
+CRZ_INFO, CRZ_CTRL, ENGINE = 0x21B, 0x21C, 0xFD
 HOLD_ID = 0x21A << 18
 PERIOD = 20000
 RADAR_US = 236   # CRZ_INFO on the bus
@@ -43,6 +43,7 @@ for name, argtypes, restype in (
   ("race_timer_hold", [], None),
   ("race_probe_set", [ctypes.c_uint32, ctypes.c_uint8], None),
   ("race_probe_skip", [ctypes.c_uint32], None),
+  ("shadow_test_rx", [ctypes.POINTER(CANPacket), ctypes.c_uint8, ctypes.POINTER(CANPacket)], ctypes.c_bool),
 ):
   getattr(lib, name).argtypes = argtypes
   getattr(lib, name).restype = restype
@@ -319,6 +320,84 @@ class TestRace(unittest.TestCase):
     self.run_bus(bus, 10)
     lib.race_probe_skip(5)
     self.run_bus(bus, 20, start=10)
+
+
+
+def crz_ctrl(setting, base="0a018b2000001000"):
+  d = bytearray.fromhex(base)
+  d[2] = (d[2] & ~0x1C & 0xFF) | (setting << 2)
+  return bytes(d)
+
+
+class TestShadow(unittest.TestCase):
+  """The shadow slot on Mazda's CRZ_CTRL: openpilot's frame is kept, and each of the radar's frames
+  is followed by a copy carrying openpilot's distance bars."""
+
+  def setUp(self):
+    self.configure(RADAR_RACE | PCM_HOLD)
+
+  def configure(self, param):
+    self.assertEqual(0, lib.set_safety_hooks(CarParams.SafetyModel.mazda, param))
+    lib.race_test_reset()
+    self.drain()
+    timer.value = 1_000_000
+
+  def tearDown(self):
+    self.drain()  # a blocked frame comes back on the rx queue
+
+  @staticmethod
+  def drain():
+    for q in (lib.tx1_q, lib.rx_q):
+      while lib.can_pop(q, ctypes.byref(CANPacket())):
+        pass
+
+  def ask(self, setting):
+    lib.can_send(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(setting, "0000000000000000"))), 0, False)
+
+  def radar(self, setting, addr=CRZ_CTRL, bus=0):
+    out = CANPacket()
+    built = lib.shadow_test_rx(ctypes.byref(libpanda_py.make_CANPacket(addr, bus, crz_ctrl(setting))), bus, ctypes.byref(out))
+    return bytes(out.data[0:8]) if built else None
+
+  def test_openpilots_frame_is_kept_not_sent(self):
+    self.ask(3)
+    self.assertFalse(lib.can_pop(lib.tx1_q, ctypes.byref(CANPacket())))
+
+  def test_the_radars_frame_is_followed_by_ours(self):
+    self.ask(3)
+    for radar_setting in (1, 2, 4):
+      self.assertEqual(crz_ctrl(3), self.radar(radar_setting))
+
+  def test_nothing_without_openpilots_frame(self):
+    self.assertIsNone(self.radar(1))
+
+  def test_nothing_when_the_radar_already_shows_it_or_shows_no_bars(self):
+    self.ask(3)
+    self.assertIsNone(self.radar(3))
+    self.assertIsNone(self.radar(0))
+
+  def test_only_the_slots_frame_on_its_bus(self):
+    self.ask(3)
+    self.assertIsNone(self.radar(1, addr=CRZ_INFO))
+    self.assertIsNone(self.radar(1, bus=2))
+
+  def test_a_stale_frame_is_dropped(self):
+    self.ask(3)
+    timer.value += 900_000
+    self.assertEqual(crz_ctrl(3), self.radar(1))
+    timer.value += 200_000
+    self.assertIsNone(self.radar(1))
+
+  def test_a_mode_change_forgets_the_frame(self):
+    self.ask(3)
+    self.configure(RADAR_RACE | PCM_HOLD)
+    self.assertIsNone(self.radar(1))
+
+  def test_no_slot_without_the_race(self):
+    self.configure(0)
+    self.ask(3)  # not in the stock tx list: blocked
+    self.assertFalse(lib.can_pop(lib.tx1_q, ctypes.byref(CANPacket())))
+    self.assertIsNone(self.radar(1))
 
 
 if __name__ == "__main__":
