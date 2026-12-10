@@ -79,11 +79,6 @@ void race_test_rx(const CANPacket_t *pkt, uint8_t bus) {
   const RaceSlot *slot = safety_race_slot();
   race_rx(slot, pkt, bus);
 }
-// the same for the shadow slot: true with the copy the panda would queue
-bool shadow_test_rx(const CANPacket_t *pkt, uint8_t bus, CANPacket_t *out) {
-  const ShadowSlot *slot = safety_shadow_slot();
-  return shadow_rx(slot, pkt, bus, out);
-}
 // the safety state the race reads (no rx hooks run in these tests)
 void race_test_set_state(bool allowed, bool moving) {
   safety.controls_allowed = allowed;
