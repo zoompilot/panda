@@ -268,7 +268,11 @@ bool can_init(uint8_t can_number) {
 
   if (can_number != 0xffU) {
     FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
-    ret &= can_set_speed(can_number);
+    if ((can_number == 1U) && (safety_setup.current_safety_mode == SAFETY_MAZDA)) {
+      llcan_irq_disable(FDCANx);
+      return false;
+    }
+    ret = can_set_speed(can_number);
     race_hw_init(can_number);
     ret &= llcan_init(FDCANx);
     // in case there are queued up messages
